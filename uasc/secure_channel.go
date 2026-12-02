@@ -1193,6 +1193,8 @@ func (s *SecureChannel) sendRequestWithTimeout(
 
 	ch, err := s.sendAsyncWithTimeout(ctx, req, reqID, instance, authToken, respRequired, timeout)
 	s.pendingReq.Done()
+	// sendAsyncWithTimeout removes a handler it registered when it
+	// returns an error.
 	if err != nil {
 		return err
 	}
@@ -1269,7 +1271,15 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	authToken *ua.NodeID,
 	respRequired bool,
 	timeout time.Duration,
-) (<-chan *MessageBody, error) {
+) (resp <-chan *MessageBody, err error) {
+	// A context that is already done must not draw a SequenceNumber or
+	// register a handler. OPC 10000-6 §6.7.2.4: the number "shall be
+	// incremented by exactly one for each MessageChunk sent". A number
+	// taken and never written is a gap, and the peer rejects the next
+	// chunk (see verifyReceivedSequenceNumber).
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	instance.Lock()
 	defer instance.Unlock()
@@ -1280,16 +1290,20 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 
+	// A cancel that arrived while this send waited for the locks must
+	// not draw a SequenceNumber either.
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	m, err := instance.newRequestMessage(req, reqID, authToken, timeout)
 	if err != nil {
 		return nil, err
 	}
 
-	var resp chan *MessageBody
-
 	if respRequired {
 		// register the handler if a callback was passed
-		resp = make(chan *MessageBody, 1)
+		ch := make(chan *MessageBody, 1)
 
 		s.handlersMu.Lock()
 
@@ -1298,8 +1312,18 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, errors.Errorf("error: duplicate handler registration for request id %d", reqID)
 		}
 
-		s.handlers[reqID] = resp
+		s.handlers[reqID] = ch
 		s.handlersMu.Unlock()
+		resp = ch
+
+		// sendRequestWithTimeout only pops the handler after a successful
+		// send, while it waits for the response. Drop it on every error
+		// return from here, including a failed write of a later chunk.
+		defer func() {
+			if err != nil {
+				s.popHandler(reqID)
+			}
+		}()
 	}
 
 	chunks, err := m.EncodeChunks(instance.maxBodySize)
@@ -1307,12 +1331,15 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		return nil, err
 	}
 
+	// The first SequenceNumber was drawn by newRequestMessage. Each later
+	// chunk draws its own immediately before it is written. Once that
+	// first number has been taken the whole message is written, including
+	// when ctx is cancelled between chunks: stopping before the first
+	// write would skip the number already taken, and stopping after it
+	// would leave the peer with an unfinished message. A cancel that
+	// arrives after the checks above is reported by sendRequestWithTimeout
+	// while it waits for the response.
 	for i, chunk := range chunks {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
 		if i > 0 { // fix sequence number on subsequent chunks
 			number := instance.nextSequenceNumber()
 			binary.LittleEndian.PutUint32(chunk[16:], uint32(number))
